@@ -610,6 +610,8 @@ class OffloadingConnectorScheduler:
         )
 
         self._req_status: dict[ReqId, RequestOffloadState] = {}
+        self._stored_req_ids: set[str] = set()
+        self._last_load_s: float | None = None
         self._current_batch_load_jobs: dict[int, TransferJob] = {}
         self._current_batch_jobs_to_flush: set[int] = set()
         # GPU block IDs allocated in the current engine step
@@ -1893,6 +1895,7 @@ class OffloadingConnectorScheduler:
             req_status.finished_signaled = True
             self.manager.on_request_finished(req_status.req_context)
             if not req_status.transfer_jobs:
+                self._stored_req_ids.add(req_id)
                 del self._req_status[req_id]
         self._current_batch_load_jobs = {}
         self._current_batch_jobs_to_flush = set()
@@ -1922,6 +1925,7 @@ class OffloadingConnectorScheduler:
         if not meta.transfer_stats.is_empty():
             transfer_stats = OffloadingConnectorStats()
             if not meta.transfer_stats.load.is_empty():
+                self._last_load_s = float(meta.transfer_stats.load.time)
                 transfer_stats.increase_counter(
                     _TransferMetricName.LOAD_BYTES,
                     meta.transfer_stats.load.bytes,
@@ -1985,6 +1989,7 @@ class OffloadingConnectorScheduler:
             del self._jobs[job_id]
             req_status.transfer_jobs.remove(job_id)
             if req_status.finished_signaled and not req_status.transfer_jobs:
+                self._stored_req_ids.add(job_status.req_id)
                 del self._req_status[job_status.req_id]
 
     def get_stats(self) -> OffloadingConnectorStats | None:
@@ -2001,6 +2006,16 @@ class OffloadingConnectorScheduler:
                 stats.aggregate(manager_stats)
 
         return stats
+
+    def store_state(self, request_id: str) -> str:
+        if request_id in self._stored_req_ids:
+            return "stored"
+        if request_id in self._req_status:
+            return "pending"
+        return "missing"
+
+    def last_load_s(self) -> float | None:
+        return self._last_load_s
 
     def request_finished(
         self,

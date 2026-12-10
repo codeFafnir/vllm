@@ -1297,6 +1297,45 @@ class Worker(WorkerBase):
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
         return self.model_runner.sample_tokens(grammar_output)
 
+    def _zipcache_gpu_pages(self, scheduler_output: "SchedulerOutput") -> None:
+        if os.environ.get("ZIPCACHE_PACK") != "1":
+            return
+        from vllm.v1.core.sched.zipcache_codec import fp8_token_regions, quantize_gpu_page
+
+        block_ids: list[int] = []
+        for request in scheduler_output.scheduled_new_reqs:
+            for group in request.block_ids:
+                block_ids.extend(group)
+        for groups in scheduler_output.scheduled_cached_reqs.new_block_ids:
+            if not groups:
+                continue
+            for group in groups:
+                block_ids.extend(group)
+        if not block_ids:
+            return
+        caches = getattr(self.model_runner, "kv_caches", None)
+        if not caches:
+            return
+        applied = 0
+        skipped = 0
+        seen: set[int] = set()
+        for block_id in block_ids:
+            if block_id in seen:
+                continue
+            seen.add(block_id)
+            for tensor in caches:
+                if tensor is None:
+                    continue
+                for row in fp8_token_regions(tensor, block_id):
+                    if quantize_gpu_page(row):
+                        applied += 1
+                    else:
+                        skipped += 1
+        if skipped:
+            logger.info("zipcache_gpu_skip blocks=%d", skipped)
+        if applied:
+            logger.info("zipcache_gpu_apply blocks=%d", applied)
+
     @torch.inference_mode()
     @with_gpu_sync_check
     def execute_model(
@@ -1328,6 +1367,7 @@ class Worker(WorkerBase):
             output = self.model_runner.execute_model(
                 scheduler_output, intermediate_tensors
             )
+            self._zipcache_gpu_pages(scheduler_output)
             if (
                 self.use_v2_model_runner
                 and self.model_runner.is_pooling_model

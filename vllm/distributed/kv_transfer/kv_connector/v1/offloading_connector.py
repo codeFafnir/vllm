@@ -212,6 +212,14 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         self.connector_scheduler.update_connector_output(connector_output)
 
+    def store_state(self, request_id: str) -> str:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.store_state(request_id)
+
+    def last_load_s(self) -> float | None:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.last_load_s()
+
     def request_finished(
         self,
         request: "Request",

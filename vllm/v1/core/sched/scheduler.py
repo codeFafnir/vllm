@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
+import json
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 from vllm.compilation.cuda_graph import CUDAGraphStat
@@ -36,6 +38,38 @@ from vllm.v1.core.encoder_cache_manager import (
     EncoderDecoderCacheManager,
 )
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+from vllm.v1.core.sched.pressure_ttl import (
+    AIMD_ADD,
+    AIMD_MULT,
+    ALPHA,
+    BETA,
+    EWMA_DECAY,
+    GAMMA,
+    HAND_TTR_WEIGHTS,
+    HOT_MAX,
+    PINNED_BLOCK_FRACTION,
+    QUIET_STEPS,
+    SCALE_MAX,
+    SCALE_MIN,
+    WARM_MAX,
+    choose_victim,
+    ewma,
+    pressure_ttl,
+    scale_after_pressure,
+    scale_after_quiet,
+    tier_of,
+    ttr_features,
+    ttr_probability,
+)
+from vllm.v1.core.sched.cache_policy import (
+    QUANT_FACTOR,
+    CacheChoice,
+    CacheStoreError,
+    choose_action,
+    note_late_reload,
+    observe_gap,
+    release_after_store,
+)
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
@@ -233,13 +267,29 @@ class Scheduler(SchedulerInterface):
 
         # Continuum: pin finished agent turns' KV for continuum_ttl_s.
         self.continuum_ttl_s = float(self.scheduler_config.continuum_ttl_s)
-        # session_id -> (finished request holding KV, pin deadline monotonic)
-        self.pinned: dict[str, tuple[Request, float]] = {}
+        # session_id -> (request, deadline, tier, ttr)
+        self.pinned: dict[str, tuple[Request, float, str, float]] = {}
         self._program_first_entry: dict[str, float] = {}
         self._continuum_pins = 0
         self._continuum_unpins_ttl = 0
         self._continuum_unpins_next_turn = 0
         self._continuum_unpins_pressure = 0
+        self._continuum_unpins_cold = 0
+        self._ttl_scale = 1.0
+        self._quiet_steps = 0
+        self._p_mem = 0.0
+        self._p_queue = 0.0
+        self._pressured_this_step = False
+        self._turn_count: dict[str, int] = {}
+        self._ewma_gap: dict[str, float] = {}
+        self._last_finish_wall: dict[str, float] = {}
+        self._ttr_weights = self._load_ttr_weights()
+        self._gap_samples: dict[str, list[tuple[float, bool]]] = {}
+        self._gap_global: list[tuple[float, bool]] = []
+        self._prefill_per_token = 1.0 / 2800.0
+        self._min_move_s = 2.0
+        self._pin_tau: dict[str, float] = {}
+        self._moved_sessions: set[str] = set()
 
         # The request IDs that are finished in between the previous and the
         # current steps. This is used to notify the workers about the finished
@@ -625,18 +675,216 @@ class Scheduler(SchedulerInterface):
             if isinstance(queue, ContinuumRequestQueue):
                 queue.set_pinned(pinned)
 
+    def _load_ttr_weights(self) -> tuple[float, ...]:
+        path = self.scheduler_config.pressure_ttr_weights
+        if not path:
+            return HAND_TTR_WEIGHTS
+        raw = json.loads(Path(path).read_text())
+        weights = tuple(float(value) for value in raw)
+        if len(weights) != len(HAND_TTR_WEIGHTS):
+            raise ValueError(
+                f"pressure TTR weights need {len(HAND_TTR_WEIGHTS)} numbers, got {len(weights)}"
+            )
+        return weights
+
+    def _update_pressure(self) -> None:
+        waiting = len(self.waiting) + len(self.kv_holding_waiting)
+        queue_sample = min(1.0, waiting / max(1, self.scheduler_config.max_num_seqs))
+        self._p_mem = ewma(self._p_mem, self.kv_cache_manager.usage, EWMA_DECAY)
+        self._p_queue = ewma(self._p_queue, queue_sample, EWMA_DECAY)
+
+    def _avg_turns(self, turn: int) -> float:
+        turns = [self._turn_count.get(session, 1) for session in self.pinned]
+        turns.append(turn)
+        return sum(turns) / len(turns)
+
+    def _pressure_pin(self, request: Request, session: str) -> None:
+        turn = self._turn_count.get(session, 0) + 1
+        last_gap = 0.0
+        previous = self._last_finish_wall.get(session)
+        if previous is not None:
+            last_gap = max(0.0, request.arrival_time - previous)
+        gap_state = self._ewma_gap.get(session, last_gap)
+        if previous is not None:
+            gap_state = ewma(gap_state, last_gap, EWMA_DECAY)
+        self._ewma_gap[session] = gap_state
+        self._turn_count[session] = turn
+        self._last_finish_wall[session] = time.time()
+        features = ttr_features(float(turn), float(request.num_prompt_tokens), last_gap, gap_state)
+        ttr = ttr_probability(features, self._ttr_weights)
+        tier = tier_of(ttr, HOT_MAX, WARM_MAX)
+        ttl_s = pressure_ttl(
+            self.continuum_ttl_s,
+            self._avg_turns(turn),
+            self._p_mem,
+            self._p_queue,
+            ALPHA,
+            BETA,
+            GAMMA,
+            self._ttl_scale,
+        )
+        if tier == "cold":
+            self._free_request_blocks(request)
+            self._continuum_unpins_cold += 1
+            logger.info(
+                "pressure_pin session=%s tier=cold ttr=%.3f ttl=%.3f p_mem=%.3f p_queue=%.3f",
+                session,
+                ttr,
+                ttl_s,
+                self._p_mem,
+                self._p_queue,
+            )
+            return
+        deadline = time.monotonic() + ttl_s
+        self.pinned[session] = (request, deadline, tier, ttr)
+        self._continuum_pins += 1
+        logger.info(
+            "pressure_pin session=%s tier=%s ttr=%.3f ttl=%.3f p_mem=%.3f p_queue=%.3f",
+            session,
+            tier,
+            ttr,
+            ttl_s,
+            self._p_mem,
+            self._p_queue,
+        )
+
     def _pin(self, request: Request) -> None:
         session = request.session_id
         assert session is not None
+        if self.scheduler_config.pressure_ttl:
+            self._pressure_pin(request, session)
+            return
         deadline = time.monotonic() + self.continuum_ttl_s
-        self.pinned[session] = (request, deadline)
+        self.pinned[session] = (request, deadline, "hot", 0.0)
         self._continuum_pins += 1
+
+    def _adaptive_finish(self, request: Request) -> None:
+        session = request.session_id
+        assert session is not None
+        tool = "tool"
+        previous = self._last_finish_wall.get(session)
+        measured = self._measured_pull_s()
+        if previous is not None:
+            last_gap = max(0.0, request.arrival_time - previous)
+            self._gap_samples[tool] = observe_gap(self._gap_samples.get(tool, []), last_gap, False)
+            self._gap_global = observe_gap(self._gap_global, last_gap, False)
+            if measured is not None and session in self._moved_sessions and last_gap < measured:
+                self._min_move_s = note_late_reload(self._min_move_s, last_gap)
+            self._moved_sessions.discard(session)
+        mem = self._request_block_count(request)
+        free = self.kv_cache_manager.block_pool.get_num_free_blocks()
+        prefill_s = self._prefill_per_token * float(request.num_prompt_tokens)
+        copy_s = measured if measured is not None else prefill_s
+        choice = choose_action(
+            self._gap_samples.get(tool, []),
+            self._gap_global,
+            float(max(mem, 1)),
+            float(free),
+            float(max(mem, 1)),
+            prefill_s,
+            copy_s,
+            copy_s,
+            QUANT_FACTOR,
+            0.5,
+            self._min_move_s,
+        )
+        self._log_cache_choice(session, tool, choice)
+        self._last_finish_wall[session] = time.time()
+        self._apply_cache_choice(request, choice)
+
+    def _request_block_count(self, request: Request) -> int:
+        try:
+            groups = self.kv_cache_manager.get_block_ids(request.request_id)
+        except KeyError:
+            return 1
+        if not groups:
+            return 1
+        return max(1, len(groups[0]))
+
+    def _log_cache_choice(self, session: str, tool: str, choice: CacheChoice) -> None:
+        logger.info(
+            "cache_action session=%s tool=%s action=%s tau=%.3f p=%.3f expected_s=%.3f",
+            session,
+            tool,
+            choice.action,
+            choice.tau_s,
+            choice.probability,
+            choice.expected_s,
+        )
+
+    def _apply_cache_choice(self, request: Request, choice: CacheChoice) -> None:
+        session = request.session_id
+        assert session is not None
+        if choice.action in ("keep", "quant_keep"):
+            deadline = time.monotonic() + choice.tau_s
+            self.pinned[session] = (request, deadline, choice.action, choice.probability)
+            self._pin_tau[session] = choice.tau_s
+            self._continuum_pins += 1
+            del self.requests[request.request_id]
+            return
+        if choice.action == "move":
+            self._start_offload(request, choice)
+            return
+        self._free_request_blocks(request)
+        del self.requests[request.request_id]
+
+    def _measured_pull_s(self) -> float | None:
+        connector = self.connector
+        if connector is None or not hasattr(connector, "last_load_s"):
+            return None
+        loaded = connector.last_load_s()
+        if not isinstance(loaded, (int, float)) or isinstance(loaded, bool):
+            return None
+        return float(loaded)
+
+    def _store_state(self, request_id: str) -> str:
+        connector = self.connector
+        if connector is None or not hasattr(connector, "store_state"):
+            return "missing"
+        return str(connector.store_state(request_id))
+
+    def _start_offload(self, request: Request, choice: CacheChoice) -> None:
+        session = request.session_id
+        assert session is not None
+        blocks = self._request_block_count(request)
+        state = self._store_state(request.request_id)
+        if state == "missing":
+            raise CacheStoreError(session, blocks, state)
+        if state == "stored":
+            self._free_request_blocks(request)
+            self._moved_sessions.add(session)
+            del self.requests[request.request_id]
+            return
+        if not release_after_store(state):
+            logger.info("cache_store_wait session=%s blocks=%d", session, blocks)
+            deadline = time.monotonic() + choice.tau_s
+            self.pinned[session] = (request, deadline, "move", choice.probability)
+            self._pin_tau[session] = choice.tau_s
+            del self.requests[request.request_id]
+            return
+        raise CacheStoreError(session, blocks, state)
+
+    def _release_stored_offloads(self) -> None:
+        for session, entry in list(self.pinned.items()):
+            request, _deadline, tier, _probability = entry
+            if tier != "move":
+                continue
+            blocks = self._request_block_count(request)
+            state = self._store_state(request.request_id)
+            if state == "pending":
+                logger.info("cache_store_wait session=%s blocks=%d", session, blocks)
+                continue
+            if state != "stored":
+                logger.info("cache_store_wait session=%s blocks=%d", session, blocks)
+                continue
+            self._unpin(session, "pressure")
+            self._moved_sessions.add(session)
 
     def _unpin(self, session: str, reason: str) -> None:
         entry = self.pinned.pop(session, None)
         if entry is None:
             return
-        request, _deadline = entry
+        request = entry[0]
         self._free_request_blocks(request)
         if reason == "ttl":
             self._continuum_unpins_ttl += 1
@@ -644,6 +892,9 @@ class Scheduler(SchedulerInterface):
             self._continuum_unpins_next_turn += 1
         elif reason == "pressure":
             self._continuum_unpins_pressure += 1
+            if self.scheduler_config.pressure_ttl:
+                self._ttl_scale = scale_after_pressure(self._ttl_scale, AIMD_MULT, SCALE_MIN)
+                self._pressured_this_step = True
 
     def _sweep_pins(self, now: float) -> None:
         if not self.pinned:
@@ -651,24 +902,53 @@ class Scheduler(SchedulerInterface):
         waiting = self._continuum_waiting_sessions()
         expired = [
             session
-            for session, (_request, deadline) in self.pinned.items()
-            if now >= deadline and session not in waiting
+            for session, entry in self.pinned.items()
+            if now >= entry[1] and session not in waiting and entry[2] != "move"
         ]
         for session in expired:
+            if self.scheduler_config.adaptive_cache:
+                tau = self._pin_tau.get(session)
+                if tau is not None:
+                    self._gap_samples.setdefault("tool", []).append((tau, True))
+                    self._gap_global.append((tau, True))
             self._unpin(session, "ttl")
 
     def _unpin_all(self, reason: str) -> None:
         for session in list(self.pinned):
             self._unpin(session, reason)
 
+    def _pinned_block_count(self) -> int:
+        total = 0
+        for request, _deadline, _tier, _ttr in self.pinned.values():
+            try:
+                groups = self.kv_cache_manager.get_block_ids(request.request_id)
+            except KeyError:
+                continue
+            if groups:
+                total += len(groups[0])
+        return total
+
+    def _enforce_pin_cap(self) -> None:
+        pool = self.kv_cache_manager.block_pool.num_gpu_blocks - 1
+        if pool <= 0:
+            return
+        cap = int(PINNED_BLOCK_FRACTION * pool)
+        while self.pinned and self._pinned_block_count() > cap:
+            if not self._continuum_try_unpin_for_pressure():
+                return
+
     def _continuum_try_unpin_for_pressure(self) -> bool:
-        """Drop the newest pin under memory pressure. Returns True if one dropped."""
+        """Drop one pin under memory pressure. Returns True if one dropped."""
         if not self.pinned:
             return False
-        session, (_request, deadline) = max(
-            self.pinned.items(), key=lambda item: item[1][1]
-        )
-        del deadline
+        if self.scheduler_config.pressure_ttl:
+            pins = [
+                (session, tier, ttr)
+                for session, (_request, _deadline, tier, ttr) in self.pinned.items()
+            ]
+            session = choose_victim(pins)
+        else:
+            session = max(self.pinned.items(), key=lambda item: item[1][1])[0]
         self._unpin(session, "pressure")
         return True
 
@@ -700,6 +980,20 @@ class Scheduler(SchedulerInterface):
         # and the "jump decoding" optimization in the future.
 
         if self.policy == SchedulingPolicy.CONTINUUM:
+            if self.scheduler_config.adaptive_cache:
+                self._release_stored_offloads()
+            if self.scheduler_config.pressure_ttl:
+                self._update_pressure()
+                if not self._pressured_this_step:
+                    self._ttl_scale, self._quiet_steps = scale_after_quiet(
+                        self._ttl_scale,
+                        self._quiet_steps,
+                        QUIET_STEPS,
+                        AIMD_ADD,
+                        SCALE_MAX,
+                    )
+                self._pressured_this_step = False
+                self._enforce_pin_cap()
             self._sweep_pins(time.monotonic())
             self._continuum_set_queue_pins()
 
@@ -1100,6 +1394,14 @@ class Scheduler(SchedulerInterface):
                             # the number of matched tokens.
                             skip_request(request_queue)
                             continue
+                        if ext_tokens > 0:
+                            logger.info(
+                                "cache_load session=%s tokens=%d",
+                                request.session_id,
+                                ext_tokens,
+                            )
+                        elif request.session_id in self._moved_sessions:
+                            logger.info("cache_load_miss session=%s", request.session_id)
 
                         if self.prefix_replay_tokens and not (
                             ext_tokens and self._load_restores_replay_window(request)
@@ -1364,6 +1666,19 @@ class Scheduler(SchedulerInterface):
                 # Replayed tokens are already counted in the adopted hit; a
                 # chunk that ends inside the replayed range needs no new slots.
                 num_tokens_past_hit = max(num_new_tokens - num_replay_tokens, 0)
+                # The prefix lookup has already seen this session's pin. Drop
+                # that extra reference before the tail asks for new blocks.
+                if (
+                    self.policy == SchedulingPolicy.CONTINUUM
+                    and request.num_computed_tokens == 0
+                    and request.session_id is not None
+                    and request.session_id in self.pinned
+                    and not (
+                        self.pinned[request.session_id][2] == "move"
+                        and self._store_state(self.pinned[request.session_id][0].request_id) != "stored"
+                    )
+                ):
+                    self._unpin(request.session_id, "next_turn")
                 new_blocks = self.kv_cache_manager.allocate_slots(
                     request,
                     num_tokens_past_hit,
@@ -2741,6 +3056,10 @@ class Scheduler(SchedulerInterface):
         else:
             if request.resumable:
                 request.streaming_queue = deque()
+            # Expire pins whose deadline passed during a quiet tool gap, before
+            # this arrival is protected by the waiting-session skip.
+            if self.policy == SchedulingPolicy.CONTINUUM:
+                self._sweep_pins(time.monotonic())
             self._enqueue_waiting_request(request)
             self.requests[request.request_id] = request
             if self.spec_decode_metrics_level != "none":
@@ -2865,7 +3184,9 @@ class Scheduler(SchedulerInterface):
             and request.status != RequestStatus.FINISHED_ERROR
             and not delay_free_blocks
         )
-        if should_pin:
+        if should_pin and self.scheduler_config.adaptive_cache:
+            self._adaptive_finish(request)
+        elif should_pin:
             self._pin(request)
             # Drop from the active map; the Request object lives in self.pinned
             # until TTL / next-turn / pressure releases its blocks.

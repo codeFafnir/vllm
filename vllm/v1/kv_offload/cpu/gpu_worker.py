@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import functools
+import os
 import time
 from collections import deque
 from collections.abc import Sequence
@@ -28,6 +29,7 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.cpu.host_register import host_register, host_unregister
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
+from vllm.v1.core.sched.zipcache_codec import ZipCacheError, store_page
 from vllm.v1.kv_offload.cpu.swap_blocks_triton import (
     THRESHOLD_BYTES,
     swap_blocks_batch,
@@ -531,6 +533,49 @@ class SingleDirectionOffloadingHandler:
         writer_mask = cpu_page_ids % mapping.num_writers == mapping.writer_index
         return block_bases_src[writer_mask], block_bases_dst[writer_mask]
 
+    def _zipcache_on(self) -> bool:
+        return (
+            os.environ.get("ZIPCACHE_PACK") == "1"
+            and self._canonical_copy_plans is None
+            and self.src_blocks_per_chunk == 1
+            and self.dst_blocks_per_chunk == 1
+        )
+
+    def _zipcache_transfer(
+        self,
+        src_blocks: np.ndarray,
+        dst_blocks: np.ndarray,
+        group_sizes: Sequence[int],
+        block_indices: Sequence[int],
+    ) -> int:
+        if not self.gpu_to_cpu:
+            return 0
+        src_offset = 0
+        dst_offset = 0
+        num_bytes = 0
+        for g_idx, (group_size, _block_idx) in enumerate(zip(group_sizes, block_indices)):
+            if group_size == 0:
+                continue
+            src_slice = src_blocks[src_offset : src_offset + group_size]
+            dst_slice = dst_blocks[dst_offset : dst_offset + group_size]
+            src_offset += group_size
+            dst_offset += group_size
+            for data_ref in self.layer_refs_per_group[g_idx]:
+                if self.gpu_to_cpu:
+                    gpu = self.src_tensors[data_ref.tensor_idx]
+                    pairs = zip(src_slice.tolist(), dst_slice.tolist())
+                    for gpu_id, cpu_id in pairs:
+                        try:
+                            store_page(gpu.data_ptr(), int(cpu_id), gpu[int(gpu_id)])
+                        except ZipCacheError:
+                            logger.warning("zipcache_pack_error block=%s", gpu_id)
+                else:
+                    continue
+                num_bytes += group_size * data_ref.page_size_bytes
+        if src_offset != len(src_blocks) or dst_offset != len(dst_blocks):
+            raise ValueError(f"zipcache blocks src {src_offset}/{len(src_blocks)} dst {dst_offset}/{len(dst_blocks)}")
+        return num_bytes
+
     def transfer_async(
         self, job_id: int, src_spec: LoadStoreSpec, dst_spec: LoadStoreSpec
     ) -> bool:
@@ -684,6 +729,8 @@ class SingleDirectionOffloadingHandler:
                     sizes,
                     is_src_access_order_any=is_src_access_order_any,
                 )
+            if self._zipcache_on():
+                self._zipcache_transfer(src_blocks, dst_blocks, group_sizes, block_indices)
             end_event.record(stream)
 
         self._transfer_events[job_id] = end_event

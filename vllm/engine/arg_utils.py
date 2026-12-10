@@ -748,6 +748,9 @@ class EngineArgs:
     enable_mm_processor_stats: bool = ObservabilityConfig.enable_mm_processor_stats
     scheduling_policy: SchedulerPolicy = SchedulerConfig.policy
     continuum_ttl_s: float = SchedulerConfig.continuum_ttl_s
+    pressure_ttl: bool = SchedulerConfig.pressure_ttl
+    pressure_ttr_weights: str | None = SchedulerConfig.pressure_ttr_weights
+    adaptive_cache: bool = SchedulerConfig.adaptive_cache
     scheduler_cls: str | type[object] | None = SchedulerConfig.scheduler_cls
 
     pooler_config: PoolerConfig | None = ModelConfig.pooler_config
@@ -1749,6 +1752,15 @@ class EngineArgs:
             "--continuum-ttl-s", **scheduler_kwargs["continuum_ttl_s"]
         )
         scheduler_group.add_argument(
+            "--pressure-ttl", **scheduler_kwargs["pressure_ttl"]
+        )
+        scheduler_group.add_argument(
+            "--pressure-ttr-weights", **scheduler_kwargs["pressure_ttr_weights"]
+        )
+        scheduler_group.add_argument(
+            "--adaptive-cache", **scheduler_kwargs["adaptive_cache"]
+        )
+        scheduler_group.add_argument(
             "--enable-chunked-prefill",
             **{
                 **scheduler_kwargs["enable_chunked_prefill"],
@@ -2633,6 +2645,9 @@ class EngineArgs:
             is_encoder_decoder=model_config.is_encoder_decoder,
             policy=self.scheduling_policy,
             continuum_ttl_s=self.continuum_ttl_s,
+            pressure_ttl=self.pressure_ttl,
+            pressure_ttr_weights=self.pressure_ttr_weights,
+            adaptive_cache=self.adaptive_cache,
             scheduler_cls=self.scheduler_cls,
             long_prefill_token_threshold=self.long_prefill_token_threshold,
             long_prefill_token_threshold_adaptive=(

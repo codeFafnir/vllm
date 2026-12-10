@@ -171,6 +171,17 @@ class SchedulerConfig:
     """Seconds a finished agent turn's KV cache stays pinned waiting for the
     next turn of the same session. Only used by the "continuum" policy."""
 
+    pressure_ttl: bool = False
+    """Scale continuum_ttl_s by memory and queue pressure, and demote pins by
+    predicted time-to-reuse. Only used by the "continuum" policy."""
+
+    pressure_ttr_weights: str | None = None
+    """JSON list of 5 TTR weights. None uses the built-in hand weights."""
+
+    adaptive_cache: bool = False
+    """Choose keep, quantize-and-keep, move, or evict from the per-tool
+    duration sample. Only used by the "continuum" policy."""
+
     disable_chunked_mm_input: bool = False
     """If set to true and chunked prefill is enabled, we do not want to
     partially schedule a multimodal item. Only used in V1
